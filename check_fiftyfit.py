@@ -9,21 +9,67 @@ Instellen via environment variables:
 """
 import json
 import os
+import re
 import urllib.request
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
-API_URL = "https://spurd.booqi.me/api/products/293152/plots?order%5Bquantity%5D=1&language=nl"
-BOOK_URL = "https://spurd.booqi.me/product/293152/fiftyfit"
+# Openbaar FiftyFit-rooster (Dewi Online), zoals ingesloten op BOOK_URL
+ROOSTER_URL = (
+    "https://spurd.dewi-online.nl/iframe/lessons/club/940"
+    "?signature=1bad3f681675a05f0a9bb1029e37324756c984fd5a69bf57f1c00233b73e26b5"
+    "&activity=8536&view=month&date="
+)
+BOOK_URL = "https://leeghwaterbad.nl/aanbod/fiftyfit/"
+# shortcut: lessen verder dan 9 maanden vooruit worden niet gezien, ophogen als Spurd verder vooruit plant
+MAANDEN = 9
 STATE_FILE = Path("state.json")
 DAGEN = ["ma", "di", "wo", "do", "vr", "za", "zo"]
 
 
+def parse_month(page, first):
+    """Haalt de lessen uit de maandkalender die `first` (de 1e van de maand) bevat."""
+    day = first - timedelta(days=first.weekday())  # de kalender begint op maandag
+    slots = []
+    for cell in page.split("<!-- Day Number -->")[1:]:
+        number = re.search(r">\s*(\d+)\s*<", cell)
+        if not number or int(number[1]) != day.day:
+            raise RuntimeError(f"Rooster heeft een andere opbouw dan verwacht (bij {day})")
+        parts = re.split(r"lesson=(\d+)'\)", cell)
+        for sid, lesson in zip(parts[1::2], parts[2::2]):
+            if "fifty" not in lesson.lower():
+                continue
+            start = re.search(r">\s*(\d\d:\d\d)\s*<", lesson)[1]
+            # "49/50" = aanmeldingen/maximum; zonder maximum is niet te zien of er plek is
+            count = re.search(r">\s*(\d+)\s*/\s*(\d+)\s*<", lesson)
+            free = max(0, int(count[2]) - int(count[1])) if count else 0
+            slots.append({
+                "id": int(sid),
+                "date": day.isoformat(),
+                "time": {"start": start},
+                "availability": {"amount": free},
+                "selectable": day >= date.today(),
+            })
+        day += timedelta(days=1)
+    return slots
+
+
 def get_slots():
-    req = urllib.request.Request(API_URL, headers={"User-Agent": "Mozilla/5.0 (plekken-checker)"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.load(resp)
-    return data["response"]
+    slots = {}
+    first = date.today().replace(day=1)
+    for _ in range(MAANDEN):
+        req = urllib.request.Request(
+            ROOSTER_URL + first.isoformat(), headers={"User-Agent": "Mozilla/5.0 (plekken-checker)"}
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            page = resp.read().decode("utf-8")
+        if "<!-- Day Number -->" not in page:
+            raise RuntimeError("Geen kalender gevonden: is het rooster van Spurd veranderd?")
+        slots.update({slot["id"]: slot for slot in parse_month(page, first)})  # randdagen staan in twee maanden
+        first = (first + timedelta(days=32)).replace(day=1)
+    if not slots:
+        raise RuntimeError("Geen FiftyFit-lessen gevonden: is het rooster van Spurd veranderd?")
+    return list(slots.values())
 
 
 def matches_filter(slot):
